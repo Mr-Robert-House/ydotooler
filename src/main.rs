@@ -923,8 +923,11 @@ fn action_add_key(terminal: &mut Term, app: &mut App) -> Result<()> {
 
 /// Prompt for X Y coordinates in a small centered box.
 /// Returns `Some((x, y))` on Enter, `None` on Esc.
-fn pick_coords(terminal: &mut Term, absolute: bool) -> Result<Option<(i32, i32)>> {
-    let mut buf = String::new();
+fn pick_coords(terminal: &mut Term, absolute: bool, prefill: Option<(i32, i32)>) -> Result<Option<(i32, i32)>> {
+    let mut buf = match prefill {
+        Some((x, y)) => format!("{} {}", x, y),
+        None => String::new(),
+    };
     let kind = if absolute { "absolute" } else { "relative" };
     terminal.clear()?;
 
@@ -983,7 +986,7 @@ fn action_add_mousemove(terminal: &mut Term, app: &mut App) -> Result<()> {
     };
     let absolute = kind == "absolute";
 
-    match pick_coords(terminal, absolute)? {
+    match pick_coords(terminal, absolute, None)? {
         Some((x, y)) => {
             app.insert_after_cursor(EventKind::MouseMove { x, y, absolute });
             app.status = format!(
@@ -1046,7 +1049,7 @@ fn action_edit(terminal: &mut Term, app: &mut App) -> Result<()> {
             if let Some(kind) = pick_from_list(terminal, "Mouse move type", &["absolute", "relative"])? {
                 let new_abs = kind == "absolute";
                 // Then re-enter coordinates
-                if let Some((nx, ny)) = pick_coords(terminal, new_abs)? {
+                if let Some((nx, ny)) = pick_coords(terminal, new_abs, Some((current_x, current_y)))? {
                     app.project.events[idx] = EventKind::MouseMove { x: nx, y: ny, absolute: new_abs };
                     app.status = format!("Mouse move updated: {} ({}, {})",
                         if new_abs { "abs" } else { "rel" }, nx, ny);
