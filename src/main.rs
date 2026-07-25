@@ -45,11 +45,12 @@ impl Mode {
 
 #[derive(Debug, Clone)]
 enum EventKind {
-    Key   { code: String, name: String, mode: Mode },
-    Click { code: String, name: String, mode: Mode },  // mouse button via ydotool key
-    Delay (String),
-    Type  (String),
-    LoopStart(u32),   // 0 = infinite
+    Key       { code: String, name: String, mode: Mode },
+    Click     { code: String, name: String, mode: Mode },  // mouse button via ydotool key
+    MouseMove { x: i32, y: i32, absolute: bool },
+    Delay     (String),
+    Type      (String),
+    LoopStart (u32),   // 0 = infinite
     LoopEnd,
 }
 
@@ -60,6 +61,10 @@ impl EventKind {
                 format!("KEY {} ({}) {}", name, code, mode.as_str()),
             EventKind::Click { code, name, mode } =>
                 format!("CLICK {} ({}) {}", name, code, mode.as_str()),
+            EventKind::MouseMove { x, y, absolute } => {
+                let kind = if *absolute { "abs" } else { "rel" };
+                format!("MOUSEMOVE ({}) x={} y={}", kind, x, y)
+            }
             EventKind::Delay(d)      => format!("DELAY {}s", d),
             EventKind::Type(s)       => format!("TYPE \"{}\"", s),
             EventKind::LoopStart(0)  => "LOOP ∞ (infinite)".to_string(),
@@ -91,6 +96,12 @@ impl EventKind {
                 out.push(format!("{}{}", indent, cmd));
                 if auto_delay != "0" { out.push(format!("{}sleep {}", indent, auto_delay)); }
             }
+            EventKind::MouseMove { x, y, absolute } => {
+                let flag = if *absolute { "--absolute " } else { "" };
+                let cmd = format!("ydotool mousemove {}-x {} -y {}", flag, x, y);
+                out.push(format!("{}{}", indent, cmd));
+                if auto_delay != "0" { out.push(format!("{}sleep {}", indent, auto_delay)); }
+            }
             EventKind::Delay(d)     => out.push(format!("{}sleep {}", indent, d)),
             EventKind::Type(s)      => {
                 out.push(format!("{}ydotool type \"{}\"", indent, s));
@@ -109,6 +120,8 @@ impl EventKind {
                 format!("KEY|{}|{}|{}", code, name, mode.as_str()),
             EventKind::Click { code, name, mode } =>
                 format!("CLICK|{}|{}|{}", code, name, mode.as_str()),
+            EventKind::MouseMove { x, y, absolute } =>
+                format!("MOUSEMOVE|{}|{}|{}", x, y, if *absolute { "abs" } else { "rel" }),
             EventKind::Delay(d)     => format!("DELAY|{}||", d),
             EventKind::Type(s)      => format!("TYPE|{}||", s),
             EventKind::LoopStart(n) => format!("LOOP_START|{}||", n),
@@ -127,6 +140,11 @@ impl EventKind {
                 code: parts[1].to_string(),
                 name: parts[2].to_string(),
                 mode: if parts.len() >= 4 { Mode::from_str(parts[3]) } else { Mode::PressRelease },
+            }),
+            "MOUSEMOVE" if parts.len() >= 4 => Some(EventKind::MouseMove {
+                x: parts[1].parse().unwrap_or(0),
+                y: parts[2].parse().unwrap_or(0),
+                absolute: parts[3] == "abs",
             }),
             "DELAY" if parts.len() >= 2 => Some(EventKind::Delay(parts[1].to_string())),
             "TYPE"  if parts.len() >= 2 => Some(EventKind::Type(parts[1].to_string())),
@@ -380,6 +398,7 @@ const MENU: &[&str] = &[
     "Add key",
     "Add delay",
     "Add type",
+    "Add mouse move",
     "Add loop block",
     "Move up",
     "Move down",
@@ -595,12 +614,13 @@ fn draw_events(f: &mut Frame, app: &mut App, area: Rect) {
             let lineno = line_nos.get(i).copied().unwrap_or(i + 1);
 
             let (icon, color) = match ev {
-                EventKind::Key { .. }   => ("⌨ ", Color::Green),
-                EventKind::Click { .. } => ("🖱 ", Color::LightRed),
-                EventKind::Delay(_)     => ("⏱ ", Color::Magenta),
-                EventKind::Type(_)      => ("T ", Color::Cyan),
-                EventKind::LoopStart(_) => ("↩ ", Color::Yellow),
-                EventKind::LoopEnd      => ("↪ ", Color::Yellow),
+                EventKind::Key { .. }       => ("⌨ ", Color::Green),
+                EventKind::Click { .. }     => ("🖱 ", Color::LightRed),
+                EventKind::MouseMove { .. } => ("⇱ ", Color::LightBlue),
+                EventKind::Delay(_)         => ("⏱ ", Color::Magenta),
+                EventKind::Type(_)          => ("T ", Color::Cyan),
+                EventKind::LoopStart(_)     => ("↩ ", Color::Yellow),
+                EventKind::LoopEnd          => ("↪ ", Color::Yellow),
             };
 
             let sel_marker = if is_sel {
@@ -688,6 +708,13 @@ fn draw_bash_preview(f: &mut Frame, app: &mut App, area: Rect) {
                 Span::styled("ydotool ".to_string(), Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
                 Span::styled("type ".to_string(), Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
                 Span::styled(rest, Style::default().fg(Color::White)),
+            ]);
+        } else if trimmed.starts_with("ydotool mousemove") {
+            let (cmd, rest) = trimmed.split_once(' ').unwrap_or((trimmed, ""));
+            spans.extend([
+                Span::raw(leading.to_string()),
+                Span::styled(format!("{} ", cmd), Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+                Span::styled(rest.to_string(), Style::default().fg(Color::LightBlue)),
             ]);
         } else if trimmed.starts_with("ydotool") {
             // Mouse button events (BTN_ codes) get light red to distinguish from keyboard keys
@@ -894,6 +921,84 @@ fn action_add_key(terminal: &mut Term, app: &mut App) -> Result<()> {
     Ok(())
 }
 
+/// Prompt for X Y coordinates in a small centered box.
+/// Returns `Some((x, y))` on Enter, `None` on Esc.
+fn pick_coords(terminal: &mut Term, absolute: bool, prefill: Option<(i32, i32)>) -> Result<Option<(i32, i32)>> {
+    let mut buf = match prefill {
+        Some((x, y)) => format!("{} {}", x, y),
+        None => String::new(),
+    };
+    let kind = if absolute { "absolute" } else { "relative" };
+    terminal.clear()?;
+
+    loop {
+        let buf_clone = buf.clone();
+        terminal.draw(|f| {
+            let area = centered_rect(44, 7, f.size());
+            let title = format!(" {} coordinates — \"X Y\" (ESC=cancel) ", kind);
+            let hint = if absolute {
+                "Enter absolute screen position, e.g. 960 540"
+            } else {
+                "Enter relative offset from current position, e.g. -50 0"
+            };
+            let inner = Layout::default()
+                .direction(Direction::Vertical)
+                .margin(1)
+                .constraints([Constraint::Length(3), Constraint::Min(0)])
+                .split(area);
+            let input = Paragraph::new(format!(" {}_", buf_clone))
+                .block(Block::default().borders(Borders::ALL)
+                    .title(title)
+                    .border_style(Style::default().fg(Color::LightBlue)));
+            f.render_widget(input, inner[0]);
+            let hint_w = Paragraph::new(hint)
+                .style(Style::default().fg(Color::DarkGray))
+                .alignment(Alignment::Center);
+            f.render_widget(hint_w, inner[1]);
+        })?;
+
+        if let Event::Key(key) = event::read()? {
+            match key.code {
+                KeyCode::Esc => { terminal.clear()?; return Ok(None); }
+                KeyCode::Char(c) => buf.push(c),
+                KeyCode::Backspace => { buf.pop(); }
+                KeyCode::Enter => {
+                    let parts: Vec<&str> = buf.trim().split_whitespace().collect();
+                    if parts.len() == 2 {
+                        if let (Ok(x), Ok(y)) = (parts[0].parse::<i32>(), parts[1].parse::<i32>()) {
+                            terminal.clear()?;
+                            return Ok(Some((x, y)));
+                        }
+                    }
+                    // Invalid input — flash the buffer red by leaving it and continuing
+                    buf.push('?');
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn action_add_mousemove(terminal: &mut Term, app: &mut App) -> Result<()> {
+    let kind = match pick_from_list(terminal, "Mouse move type", &["absolute", "relative"])? {
+        Some(s) => s,
+        None => return Ok(()),
+    };
+    let absolute = kind == "absolute";
+
+    match pick_coords(terminal, absolute, None)? {
+        Some((x, y)) => {
+            app.insert_after_cursor(EventKind::MouseMove { x, y, absolute });
+            app.status = format!(
+                "Mouse move added: {} ({}, {}).",
+                if absolute { "abs" } else { "rel" }, x, y,
+            );
+        }
+        None => {}
+    }
+    Ok(())
+}
+
 fn action_edit(terminal: &mut Term, app: &mut App) -> Result<()> {
     let idx = match app.cursor() {
         Some(i) => i,
@@ -935,6 +1040,24 @@ fn action_edit(terminal: &mut Term, app: &mut App) -> Result<()> {
         }
         EventKind::LoopEnd => {
             app.status = "END LOOP has no editable fields.".to_string();
+        }
+        EventKind::MouseMove { x, y, absolute } => {
+            let current_x = *x;
+            let current_y = *y;
+            let current_abs = *absolute;
+            // Let the user re-pick absolute/relative first
+            if let Some(kind) = pick_from_list(terminal, "Mouse move type", &["absolute", "relative"])? {
+                let new_abs = kind == "absolute";
+                // Then re-enter coordinates
+                if let Some((nx, ny)) = pick_coords(terminal, new_abs, Some((current_x, current_y)))? {
+                    app.project.events[idx] = EventKind::MouseMove { x: nx, y: ny, absolute: new_abs };
+                    app.status = format!("Mouse move updated: {} ({}, {})",
+                        if new_abs { "abs" } else { "rel" }, nx, ny);
+                    app.project.save()?;
+                }
+            }
+            // suppress unused-variable warnings for the read-only bindings
+            let _ = (current_x, current_y, current_abs);
         }
     }
     Ok(())
@@ -1274,6 +1397,7 @@ fn handle_menu_key(terminal: &mut Term, app: &mut App, code: KeyCode) -> Result<
                 "Add key"        => action_add_key(terminal, app)?,
                 "Add delay"      => app.start_prompt("Delay (seconds, e.g. 0.5) → ", PromptTarget::AddDelay),
                 "Add type"       => app.start_prompt("Type text → ", PromptTarget::AddType),
+                "Add mouse move" => action_add_mousemove(terminal, app)?,
                 "Add loop block" => app.start_prompt("Loop count (0=∞) → ", PromptTarget::AddLoopBlock),
                 "Move up"        => {
                     let sel = app.effective_selection();
